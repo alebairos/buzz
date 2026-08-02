@@ -53,6 +53,11 @@ use dashmap::DashMap;
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 
+const SCHEDULER_TICK_SECS: u64 = 60;
+// Overlap two ticks so time spent loading/executing workflows cannot leave a
+// gap. Durable scheduled-fire claims make re-checking the prior minute safe.
+const CRON_LOOKBACK_SECS: i64 = 120;
+
 /// Runtime configuration for the workflow engine.
 #[derive(Clone, Debug)]
 pub struct WorkflowConfig {
@@ -470,8 +475,9 @@ impl WorkflowEngine {
     /// trigger, checks whether the cron expression or interval has elapsed
     /// and spawns execution if so.
     ///
-    /// Uses window-based matching for cron expressions to handle tick drift:
-    /// `schedule.after(&(now - 60s)).next() <= now` instead of `includes(now)`.
+    /// Uses overlapping window-based matching for cron expressions to handle
+    /// tick drift. The latest due instant in the lookback window is selected
+    /// instead of requiring the scheduler to wake at an exact boundary.
     ///
     /// Interval tracking is anchored on the durable scheduled-fire claim:
     /// `last_fired` is an in-memory pre-filter, but the
@@ -481,10 +487,14 @@ impl WorkflowEngine {
     /// `latest_scheduled_workflow_fire` so a process bounce cannot double-fire
     /// within an interval.
     pub async fn run(self: &Arc<Self>) {
-        tracing::info!("WorkflowEngine cron loop started (60s tick)");
+        tracing::info!(
+            tick_secs = SCHEDULER_TICK_SECS,
+            cron_lookback_secs = CRON_LOOKBACK_SECS,
+            "WorkflowEngine cron loop started"
+        );
 
         loop {
-            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            tokio::time::sleep(std::time::Duration::from_secs(SCHEDULER_TICK_SECS)).await;
 
             let now = Utc::now();
 
@@ -536,7 +546,7 @@ impl WorkflowEngine {
                     schema::TriggerDef::Schedule {
                         cron: Some(expr),
                         interval: None,
-                    } => match cron_fire_instant(expr, now, 60, workflow.id) {
+                    } => match cron_fire_instant(expr, now, CRON_LOOKBACK_SECS, workflow.id) {
                         Some(instant) => (instant, "cron"),
                         None => continue,
                     },
@@ -746,7 +756,7 @@ impl WorkflowEngine {
 /// Find the cron schedule instant that fired within the `window_secs`-wide
 /// window ending at `now`, if any.
 ///
-/// Uses window-based matching: finds the next scheduled time after
+/// Uses window-based matching: finds the most recent scheduled time after
 /// `(now - window_secs)` and returns it when it falls at or before `now`.
 /// This tolerates tick drift gracefully — a 61s tick won't miss a
 /// minute-granularity cron expression. The returned instant is the cron's own
@@ -766,7 +776,7 @@ fn cron_fire_instant(
     match normalized.parse::<cron::Schedule>() {
         Ok(sched) => {
             let window_start = now - chrono::Duration::seconds(window_secs);
-            sched.after(&window_start).next().filter(|t| *t <= now)
+            sched.after(&window_start).take_while(|t| *t <= now).last()
         }
         Err(e) => {
             tracing::warn!(
@@ -1147,6 +1157,43 @@ mod tests {
         assert!(
             cron_fire_instant("0 9 * * *", now, 60, wf_id).is_none(),
             "cron should not fire 61s after the scheduled time"
+        );
+    }
+
+    #[test]
+    fn cron_scheduler_lookback_covers_tick_processing_drift() {
+        // A sleep-based 60s loop wakes slightly more than 60s apart because
+        // loading and processing workflows takes time between sleeps. The
+        // scheduler must still recover the fire at 09:00:00 on a 09:01:01 tick.
+        let now = chrono::DateTime::parse_from_rfc3339("2026-06-15T09:01:01Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let scheduled = chrono::DateTime::parse_from_rfc3339("2026-06-15T09:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let wf_id = Uuid::new_v4();
+
+        assert_eq!(
+            cron_fire_instant("0 9 * * *", now, CRON_LOOKBACK_SECS, wf_id),
+            Some(scheduled),
+            "scheduler lookback must cover drift beyond the nominal 60s tick"
+        );
+    }
+
+    #[test]
+    fn cron_fire_instant_returns_latest_due_time_in_overlapping_window() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-06-15T12:01:01Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let latest = chrono::DateTime::parse_from_rfc3339("2026-06-15T12:01:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let wf_id = Uuid::new_v4();
+
+        assert_eq!(
+            cron_fire_instant("* * * * *", now, CRON_LOOKBACK_SECS, wf_id),
+            Some(latest),
+            "overlap must not replay an older every-minute fire"
         );
     }
 
